@@ -1,0 +1,83 @@
+name: Fuxi kernel baseline (experimental)
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/fuxi-baseline.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuxi-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CLANG_REV: r450784e
+      CLANG_SOURCE_COMMIT: 4bb6424cb1615af408ae80871131f4da8c4ddadf
+      ARCH: arm64
+      LLVM: '1'
+      LLVM_IAS: '1'
+      KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+      KBUILD_BUILD_USER: fuxi-ci
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex build-essential libssl-dev libelf-dev dwarves libncurses-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi device-tree-compiler kmod lz4
+          df -h
+      - name: Prepare Android clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/android-clang"
+          archive="$RUNNER_TEMP/clang.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_SOURCE_COMMIT/clang-$CLANG_REV.tar.gz"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/android-clang"
+          rm "$archive"
+          test -x "$RUNNER_TEMP/android-clang/bin/clang"
+          echo "$RUNNER_TEMP/android-clang/bin" >> "$GITHUB_PATH"
+      - name: Configure fuxi kernel
+        run: |
+          set -euo pipefail
+          mkdir -p out artifacts
+          clang --version | tee artifacts/clang-version.txt
+          git rev-parse HEAD | tee artifacts/source-commit.txt
+          scripts/kconfig/merge_config.sh -m -O "$PWD/out" \
+            arch/arm64/configs/gki_defconfig \
+            arch/arm64/configs/vendor/kalama_GKI.config \
+            arch/arm64/configs/vendor/fuxi_GKI.config \
+            arch/arm64/configs/vendor/fuxi_perf_a.config 2>&1 | tee artifacts/config-merge.log
+          make O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- olddefconfig 2>&1 | tee artifacts/olddefconfig.log
+          cp out/.config artifacts/kernel.config
+          grep -qx 'CONFIG_TARGET_PRODUCT_FUXI=y' out/.config
+      - name: Compile Image and in-tree modules
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- Image modules 2>&1 | tee artifacts/build.log
+          test -s out/arch/arm64/boot/Image
+          test -s out/Module.symvers
+          mkdir -p artifacts/build
+          cp out/arch/arm64/boot/Image out/Module.symvers out/System.map artifacts/build/
+          (cd out; find . -name '*.ko' -type f -print0 | tar --null -T - -czf ../artifacts/build/in-tree-modules.tar.gz)
+          make -s O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease > artifacts/build/kernelrelease.txt
+          (cd artifacts; find build -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload validation logs and experimental build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuxi-baseline-experimental-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
