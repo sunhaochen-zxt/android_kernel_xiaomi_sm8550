@@ -1,0 +1,118 @@
+name: Fuxi SukiSU-Nova + SUSFS (experimental)
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/fuxi-sukisu-susfs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuxi-sukisu-susfs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CLANG_REV: r450784e
+      CLANG_SOURCE_COMMIT: 4bb6424cb1615af408ae80871131f4da8c4ddadf
+      ARCH: arm64
+      LLVM: '1'
+      LLVM_IAS: '1'
+      KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+      KBUILD_BUILD_USER: fuxi-ci
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex build-essential libssl-dev libelf-dev dwarves libncurses-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi device-tree-compiler kmod lz4
+          df -h
+      - name: Prepare Android clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/android-clang"
+          archive="$RUNNER_TEMP/clang.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_SOURCE_COMMIT/clang-$CLANG_REV.tar.gz"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/android-clang"
+          rm "$archive"
+          test -x "$RUNNER_TEMP/android-clang/bin/clang"
+          echo "$RUNNER_TEMP/android-clang/bin" >> "$GITHUB_PATH"
+      - name: Integrate pinned SukiSU-Nova and SUSFS
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git clone --branch builtin https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          git -C KernelSU checkout --detach 4bec532dd447e2852aa8932afa768255350c103a
+          git clone --branch gki-android13-5.15 https://gitlab.com/simonpunk/susfs4ksu.git "$RUNNER_TEMP/susfs"
+          git -C "$RUNNER_TEMP/susfs" checkout --detach ae1babc2cddeee809a0d0952ae09dae82a73e456
+          git -C KernelSU rev-parse HEAD | tee artifacts/sukisu-commit.txt
+          git -C "$RUNNER_TEMP/susfs" rev-parse HEAD | tee artifacts/susfs-commit.txt
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          cp "$RUNNER_TEMP/susfs/kernel_patches/fs/"* fs/
+          cp "$RUNNER_TEMP/susfs/kernel_patches/include/linux/"* include/linux/
+          python3 - "$RUNNER_TEMP/susfs/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch" "$RUNNER_TEMP/susfs-fuxi.patch" <<'PYCODE'
+          import sys
+          from pathlib import Path
+          s=Path(sys.argv[1]).read_text()
+          changes={
+              ' \tmnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL);': ' \tmnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL|MNT_UMOUNT);',
+              ' \t\t\t\t  STATX_ATTR_DAX);': ' \t\t\t\t  STATX_ATTR_DAX |\n \t\t\t\t  STATX_ATTR_VERITY);',
+              ' \terror = vfs_getattr(&path, stat, request_mask, flags);\n+\n+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT': ' \terror = vfs_getattr(&path, stat, request_mask, flags);\n \tif (error)\n \t\tgoto out_path;\n+\n+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT',
+          }
+          for before, after in changes.items():
+              assert s.count(before)==1, before
+              s=s.replace(before,after)
+          Path(sys.argv[2]).write_text(s)
+          PYCODE
+          git apply --recount --check "$RUNNER_TEMP/susfs-fuxi.patch"
+          git apply --recount "$RUNNER_TEMP/susfs-fuxi.patch"
+          git diff --check
+      - name: Configure fuxi kernel
+        run: |
+          set -euo pipefail
+          mkdir -p out artifacts
+          clang --version | tee artifacts/clang-version.txt
+          git rev-parse HEAD | tee artifacts/source-commit.txt
+          scripts/kconfig/merge_config.sh -m -O "$PWD/out" \
+            arch/arm64/configs/gki_defconfig \
+            arch/arm64/configs/vendor/kalama_GKI.config \
+            arch/arm64/configs/vendor/fuxi_GKI.config \
+            arch/arm64/configs/vendor/fuxi_perf_a.config 2>&1 | tee artifacts/config-merge.log
+          scripts/config --file out/.config -e KSU -e KSU_SUSFS -d KPM
+          make O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- olddefconfig 2>&1 | tee artifacts/olddefconfig.log
+          cp out/.config artifacts/kernel.config
+          grep -qx 'CONFIG_TARGET_PRODUCT_FUXI=y' out/.config
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+      - name: Compile Image and in-tree modules
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- Image modules 2>&1 | tee artifacts/build.log
+          test -s out/arch/arm64/boot/Image
+          test -s out/Module.symvers
+          mkdir -p artifacts/build
+          cp out/arch/arm64/boot/Image out/Module.symvers out/System.map artifacts/build/
+          (cd out; find . -name '*.ko' -type f -print0 | tar --null -T - -czf ../artifacts/build/in-tree-modules.tar.gz)
+          make -s O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease > artifacts/build/kernelrelease.txt
+          (cd artifacts; find build -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload validation logs and experimental build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuxi-sukisu-susfs-experimental-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
