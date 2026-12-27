@@ -91,12 +91,18 @@ jobs:
             arch/arm64/configs/vendor/kalama_GKI.config \
             arch/arm64/configs/vendor/fuxi_GKI.config \
             arch/arm64/configs/vendor/fuxi_perf_a.config 2>&1 | tee artifacts/config-merge.log
-          scripts/config --file out/.config -e KSU -e KSU_SUSFS -d KPM
+          # Round 2: preserve existing defaults; compile optional features.
+          scripts/config --file out/.config -e KSU -e KSU_SUSFS -e KPM -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e TCP_CONG_CUBIC -e DEFAULT_CUBIC -e CRYPTO_LZ4HC
           make O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- olddefconfig 2>&1 | tee artifacts/olddefconfig.log
           cp out/.config artifacts/kernel.config
           grep -qx 'CONFIG_TARGET_PRODUCT_FUXI=y' out/.config
           grep -qx 'CONFIG_KSU=y' out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+          for symbol in KPM TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC DEFAULT_CUBIC CRYPTO_LZ4HC; do
+            grep -qx "CONFIG_${symbol}=y" out/.config
+          done
+          grep -qx 'CONFIG_DEFAULT_TCP_CONG="cubic"' out/.config
+          grep -qx 'CONFIG_ZRAM_DEF_COMP="lzo-rle"' out/.config
       - name: Compile Image and in-tree modules
         run: |
           set -euo pipefail
@@ -112,7 +118,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fuxi-sukisu-susfs-experimental-${{ github.run_id }}
+          name: fuxi-sukisu-susfs-kpm-round2-${{ github.run_id }}
           path: artifacts/
           if-no-files-found: warn
           retention-days: 7
