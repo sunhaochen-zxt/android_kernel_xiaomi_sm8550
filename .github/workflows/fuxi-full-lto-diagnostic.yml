@@ -1,0 +1,147 @@
+name: Fuxi Full LTO resource diagnostic
+
+on:
+  push:
+    branches: [ci/full-lto-diagnostic]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuxi-full-lto-resource-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CLANG_REV: r450784e
+      CLANG_SOURCE_COMMIT: 4bb6424cb1615af408ae80871131f4da8c4ddadf
+      ARCH: arm64
+      LLVM: '1'
+      LLVM_IAS: '1'
+      KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+      KBUILD_BUILD_USER: fuxi-ci
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex build-essential libssl-dev libelf-dev dwarves libncurses-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi device-tree-compiler kmod lz4
+          df -h
+      - name: Prepare Android clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/android-clang"
+          archive="$RUNNER_TEMP/clang.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_SOURCE_COMMIT/clang-$CLANG_REV.tar.gz"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/android-clang"
+          rm "$archive"
+          test -x "$RUNNER_TEMP/android-clang/bin/clang"
+          echo "$RUNNER_TEMP/android-clang/bin" >> "$GITHUB_PATH"
+      - name: Verify integrated source
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git -C KernelSU rev-parse HEAD | tee artifacts/sukisu-commit.txt
+          test "$(git -C KernelSU rev-parse HEAD)" = 4bec532dd447e2852aa8932afa768255350c103a
+          test -f drivers/kernelsu/Kconfig
+          grep -F '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+          echo ae1babc2cddeee809a0d0952ae09dae82a73e456 > artifacts/susfs-commit.txt
+      - name: Configure fuxi kernel
+        run: |
+          set -euo pipefail
+          mkdir -p out artifacts
+          clang --version | tee artifacts/clang-version.txt
+          git rev-parse HEAD | tee artifacts/source-commit.txt
+          scripts/kconfig/merge_config.sh -m -O "$PWD/out" \
+            arch/arm64/configs/gki_defconfig \
+            arch/arm64/configs/vendor/kalama_GKI.config \
+            arch/arm64/configs/vendor/fuxi_GKI.config \
+            arch/arm64/configs/vendor/fuxi_perf_a.config \
+            arch/arm64/configs/vendor/fuxi_experiment_b.config 2>&1 | tee artifacts/config-merge.log
+          make O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- olddefconfig 2>&1 | tee artifacts/olddefconfig.log
+          cp out/.config artifacts/kernel.config
+          grep -qx 'CONFIG_LTO_CLANG_FULL=y' out/.config
+          grep -qx 'CONFIG_CFI_CLANG=y' out/.config
+          grep -qx 'CONFIG_TARGET_PRODUCT_FUXI=y' out/.config
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+          for symbol in KPM TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC DEFAULT_CUBIC CRYPTO_LZ4HC; do
+            grep -qx "CONFIG_${symbol}=y" out/.config
+          done
+          grep -qx 'CONFIG_DEFAULT_TCP_CONG="cubic"' out/.config
+          grep -qx 'CONFIG_ZRAM_DEF_COMP="lzo-rle"' out/.config
+      - name: Compile Image and in-tree modules
+        run: |
+          set -euo pipefail
+          # Monitor the machine and build cgroup throughout the unchanged Full LTO build.
+          # Log to stdout too, because an interrupted runner may never upload artifacts.
+          mkdir -p artifacts
+          cg="/sys/fs/cgroup$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
+          snapshot() {
+            date -u '+RESOURCE %Y-%m-%dT%H:%M:%SZ'
+            awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/' /proc/meminfo
+            awk '$1 == "oom_kill" {print}' /proc/vmstat
+            df -h "$PWD" "$RUNNER_TEMP"
+            for f in memory.current memory.peak memory.max memory.events memory.swap.current memory.pressure; do
+              if [ -r "$cg/$f" ]; then
+                printf '%s: ' "$f"
+                tr '\n' ' ' < "$cg/$f"
+                printf '\n'
+              fi
+            done
+            ps -eo pid,comm,rss,vsz,pcpu --sort=-rss | head -n 12 || true
+          }
+          echo "Processors: $(nproc); cgroup: $cg"
+          snapshot | tee -a artifacts/resources.log
+          monitor() {
+            set +e
+            while true; do
+              sleep 15
+              snapshot | tee -a artifacts/resources.log
+            done
+          }
+          monitor &
+          monitor_pid=$!
+          stop_monitor() {
+            kill "$monitor_pid" 2>/dev/null || true
+            wait "$monitor_pid" 2>/dev/null || true
+          }
+          trap stop_monitor EXIT
+          set +e
+          timer=()
+          if [ -x /usr/bin/time ]; then timer=(/usr/bin/time -v); fi
+          "${timer[@]}" make -j"$(nproc)" O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- Image modules 2>&1 | tee artifacts/build.log
+          pipeline_status=("${PIPESTATUS[@]}")
+          build_rc=${pipeline_status[0]}
+          log_rc=${pipeline_status[1]}
+          stop_monitor
+          trap - EXIT
+          snapshot | tee -a artifacts/resources.log
+          sudo dmesg -T | grep -Ei 'oom|out of memory|killed process' | tail -n 30 | tee artifacts/oom-kernel.log || true
+          set -e
+          [ "$build_rc" -eq 0 ] || exit "$build_rc"
+          [ "$log_rc" -eq 0 ] || exit "$log_rc"
+          test -s out/arch/arm64/boot/Image
+          test -s out/Module.symvers
+          mkdir -p artifacts/build
+          cp out/arch/arm64/boot/Image out/Module.symvers out/System.map artifacts/build/
+          (cd out; find . -name '*.ko' -type f -print0 | tar --null -T - -czf ../artifacts/build/in-tree-modules.tar.gz)
+          make -s O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease > artifacts/build/kernelrelease.txt
+          (cd artifacts; find build -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload validation logs and experimental build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuxi-full-lto-diagnostic-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
